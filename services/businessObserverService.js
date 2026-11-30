@@ -21,7 +21,7 @@ import { sessions as botSessions } from '../controllers/botController.js';
 const logger = pino({ level: 'silent' });
 
 // الخريطة المركزية لجلسات المراقب الصامت حسب معرف المستخدم
-const observerSessions = new Map();
+export const observerSessions = new Map();
 
 // ذاكرة تخزين مؤقت لميتاداتا الجروبات لتسريع المعالجة وتفادي الحظر
 const groupMetadataCache = new Map();
