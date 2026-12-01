@@ -138,7 +138,7 @@ async function hasRegisteredBaileysCreds(userId) {
         const record = await BaileysSession.findByPk(`user_${userId}_creds`, { attributes: ['data'] });
         if (!record || !record.data) return false;
         const parsed = JSON.parse(record.data);
-        return Boolean(parsed?.registered === true && parsed?.me?.id);
+        return Boolean(parsed?.me?.id);
     } catch (_) {
         return false;
     }
@@ -1780,7 +1780,7 @@ export const startSession = async (userId, io, phoneNumber = null, options = {})
         const { state, saveCreds } = await useMySQLAuthState(userId);
 
         // CRITICAL GUARD: Do NOT open unregistered Baileys sockets during auto-restore/health-check/reconnect!
-        if (!phoneNumber && isRestore && (!state?.creds?.registered || !state?.creds?.me?.id)) {
+        if (!phoneNumber && isRestore && !state?.creds?.me?.id) {
             console.log(`⏭️ [Baileys] Skipping restore for User ${userId}: no registered WhatsApp session.`);
             reconnectAttemptCounts.delete(uidNum);
             return { status: 'not_registered', message: 'No registered WhatsApp session' };
@@ -1887,7 +1887,7 @@ export const startSession = async (userId, io, phoneNumber = null, options = {})
                 sock.__isClosed = true;
 
                 const statusCode = (lastDisconnect?.error)?.output?.statusCode;
-                const isRegistered = Boolean(sock.authState?.creds?.registered);
+                const isRegistered = Boolean(sock.authState?.creds?.me?.id || sock.authState?.creds?.registered);
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403;
                 const isUnregisteredRejection = (statusCode === 405 && !isRegistered);
                 const shouldReconnect = !isLoggedOut && !isUnregisteredRejection && statusCode !== DisconnectReason.connectionReplaced && statusCode !== 440;

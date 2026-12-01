@@ -521,7 +521,7 @@ export async function startObserverSession(userId = 3, phoneNumber = null, io = 
             } else if (connection === 'close') {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403;
-                const isUnregisteredRejection = (statusCode === 405 && !sock.authState?.creds?.registered);
+                const isUnregisteredRejection = (statusCode === 405 && !sock.authState?.creds?.registered && !sock.authState?.creds?.me?.id);
                 const shouldReconnect = !isLoggedOut && !isUnregisteredRejection && statusCode !== DisconnectReason.connectionReplaced && statusCode !== 440;
                 console.log(`⚠️ [Observer] Connection closed (status=${statusCode}). Reason:`, lastDisconnect?.error?.message, `Should reconnect: ${shouldReconnect}`);
 
