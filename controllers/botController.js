@@ -2004,9 +2004,6 @@ export const startSession = async (userId, io, phoneNumber = null, options = {})
                 }
             }
         });
-    } finally {
-        connectingUsers.delete(uidNum);
-    }
 
     // Listen for LID → phone number sharing events (Baileys v6)
     // When a user shares their phone number, WhatsApp sends this event
@@ -2818,7 +2815,10 @@ export const startSession = async (userId, io, phoneNumber = null, options = {})
         }
     });
 
-    return { status: 'started' };
+        return { status: 'started' };
+    } finally {
+        connectingUsers.delete(uidNum);
+    }
 };
 
 // 🛡️ Deduplication Cache: Prevent duplicate processing of the exact same message across Baileys / Meta
