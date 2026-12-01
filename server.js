@@ -328,6 +328,15 @@ io.on('connection', (socket) => {
 const PORT = process.env.PORT || 3005;
 
 // --- Scheduled Cron Jobs ---
+// تشغيل التذكيرات في مسار مستقل تماماً لضمان عدم تأخرها بسبب أي مهام أخرى
+cron.schedule('* * * * *', async () => {
+    try {
+        await checkDueReminders(io);
+    } catch (e) {
+        console.error('[Cron Error] checkDueReminders:', e.message);
+    }
+});
+
 // Run bot cron jobs
 let isBotCronRunning = false;
 cron.schedule('* * * * *', async () => {
@@ -337,12 +346,6 @@ cron.schedule('* * * * *', async () => {
     }
     isBotCronRunning = true;
     try {
-        // فحص التذكيرات أولاً لضمان إرسالها فوراً في ميعاد الدقيقة دون تأخير
-        try {
-            await checkDueReminders(io);
-        } catch (e) {
-            console.error('[Cron Error] checkDueReminders:', e.message);
-        }
 
         try {
             await checkScheduledFollowUps(io);

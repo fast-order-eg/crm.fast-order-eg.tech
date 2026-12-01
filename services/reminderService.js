@@ -2,7 +2,7 @@ import { Op } from 'sequelize';
 import GroupReminder from '../models/GroupReminder.js';
 import User from '../models/User.js';
 import { getSetting, setSetting } from './settingsService.js';
-import { sessions } from '../controllers/botController.js';
+import { sessions, isSocketTrulyOpen } from '../controllers/botController.js';
 import { CONFIG } from '../config.js';
 import { GoogleAuth } from 'google-auth-library';
 import { normalizePhoneToJid } from './notificationDispatcher.js';
@@ -919,6 +919,7 @@ export async function handleReminderGroupMessage({
 
 let isCheckingReminders = false;
 const activelyProcessingReminders = new Set();
+let lastNoSocketWarnAt = 0;
 
 /**
  * فحص وإرسال التذكيرات المستحقة (تستدعى دورياً عبر Cron كل دقيقة)
@@ -942,6 +943,25 @@ export async function checkDueReminders(io) {
         });
 
         if (dueReminders.length === 0) return;
+
+        // البحث عن جلسة Baileys مفتوحة ومتصلة فعلياً قبل بدء المعالجة
+        const findOpenSocket = (preferredUserId) => {
+            const candidate = sessions.get(parseInt(preferredUserId, 10)) || sessions.get(String(preferredUserId)) || sessions.get(3) || sessions.get('3');
+            if (isSocketTrulyOpen(candidate)) return candidate;
+            for (const [, sVal] of sessions.entries()) {
+                if (isSocketTrulyOpen(sVal)) return sVal;
+            }
+            return null;
+        };
+
+        const quickSockCheck = findOpenSocket(dueReminders[0].UserId);
+        if (!quickSockCheck) {
+            if (Date.now() - lastNoSocketWarnAt > 60 * 1000) {
+                console.warn(`⚠️ [Reminder Cron] Found ${dueReminders.length} due reminder(s), waiting for an open Baileys socket (User 3 still connecting or disconnected). Will auto-send immediately upon connection.`);
+                lastNoSocketWarnAt = Date.now();
+            }
+            return;
+        }
 
         console.log(`⏰ [Reminder Cron] Found ${dueReminders.length} due reminder(s) to dispatch.`);
 
@@ -968,20 +988,11 @@ export async function checkDueReminders(io) {
             activelyProcessingReminders.add(reminder.id);
 
             try {
-                // البحث عن جلسة Baileys نشطة
-                let sock = sessions.get(parseInt(reminder.UserId, 10)) || sessions.get(String(reminder.UserId)) || sessions.get(3);
-                if (!sock || !sock.user) {
-                    for (const [, sVal] of sessions.entries()) {
-                        if (sVal && sVal.user) {
-                            sock = sVal;
-                            break;
-                        }
-                    }
-                }
+                const sock = findOpenSocket(reminder.UserId);
 
-                if (!sock || !sock.user) {
-                    console.warn(`⚠️ [Reminder Cron] No active Baileys socket found to send reminder #${reminder.id}. Postponing.`);
-                    continue;
+                if (!sock) {
+                    console.warn(`⚠️ [Reminder Cron] Socket closed while processing batch at reminder #${reminder.id}. Stopping batch until reconnect.`);
+                    break;
                 }
 
                 const mentions = [];
@@ -1008,20 +1019,36 @@ export async function checkDueReminders(io) {
                     `${employeeSnippet}\n\n` +
                     `يرجى التنفيذ فوراً وإفادتنا بالنتيجة ✨${recurringFooter}`;
 
-                // محاكاة كتابة بشرية طبيعية قبل الإرسال (Anti-Ban Protection)
+                // محاكاة كتابة بشرية خفيفة محمية بمهلة قصيرة حتى لا تعطل الإرسال أبداً
                 try {
                     if (typeof sock.sendPresenceUpdate === 'function') {
-                        await sock.sendPresenceUpdate('composing', reminder.groupJid).catch(() => {});
-                        await new Promise(r => setTimeout(r, 1200 + Math.random() * 800));
-                        await sock.sendPresenceUpdate('paused', reminder.groupJid).catch(() => {});
+                        await Promise.race([
+                            sock.sendPresenceUpdate('composing', reminder.groupJid).catch(() => {}),
+                            new Promise(r => setTimeout(r, 1500))
+                        ]);
+                        await new Promise(r => setTimeout(r, 900 + Math.random() * 500));
+                        await Promise.race([
+                            sock.sendPresenceUpdate('paused', reminder.groupJid).catch(() => {}),
+                            new Promise(r => setTimeout(r, 1000))
+                        ]);
                     }
                 } catch (_) {}
 
-                // إرسال الرسالة إلى الجروب مع تفعيل المنشن
-                await sock.sendMessage(reminder.groupJid, {
-                    text: alertMsg,
-                    mentions: mentions
-                });
+                // إرسال الرسالة إلى الجروب مع تفعيل المنشن ومحاولة ثانية تلقائياً عند Timed Out المؤقت
+                const payloadMsg = { text: alertMsg, mentions };
+                try {
+                    await sock.sendMessage(reminder.groupJid, payloadMsg);
+                } catch (firstSendErr) {
+                    const errMsg = String(firstSendErr?.message || '');
+                    const statusCode = firstSendErr?.output?.statusCode;
+                    if ((errMsg.includes('Timed Out') || statusCode === 408) && isSocketTrulyOpen(sock)) {
+                        console.warn(`⚠️ [Reminder Cron] Send #${reminder.id} timed out once, retrying immediately...`);
+                        await new Promise(r => setTimeout(r, 2000));
+                        await sock.sendMessage(reminder.groupJid, payloadMsg);
+                    } else {
+                        throw firstSendErr;
+                    }
+                }
 
                 if (reminder.isRecurring) {
                     // تجديد الميعاد تلقائياً لليوم التالي أو الفترة المحددة مع الحفاظ على نفس الوقت
@@ -1067,9 +1094,13 @@ export async function checkDueReminders(io) {
                 }
 
                 // فاصل زمني آمن بين كل تذكير والآخر في حال وجود عدة تذكيرات في نفس الدقيقة
-                await new Promise(r => setTimeout(r, 2500 + Math.random() * 1500));
+                await new Promise(r => setTimeout(r, 1500 + Math.random() * 1000));
             } catch (itemErr) {
-                console.error(`❌ [Reminder Cron] Error sending reminder #${reminder.id}:`, itemErr);
+                console.error(`❌ [Reminder Cron] Error sending reminder #${reminder.id}:`, itemErr?.message || itemErr);
+                if (itemErr?.message?.includes('Connection Closed') || itemErr?.output?.statusCode === 428) {
+                    console.warn('⚠️ [Reminder Cron] Stopping current batch due to closed connection (428).');
+                    break;
+                }
             } finally {
                 activelyProcessingReminders.delete(reminder.id);
             }

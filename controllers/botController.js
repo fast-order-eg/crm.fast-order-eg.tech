@@ -18,6 +18,7 @@ import Customer from '../models/Customer.js';
 import Conversation from '../models/Conversation.js';
 import Instruction from '../models/Instruction.js';
 import Product from '../models/Product.js';
+import BaileysSession from '../models/BaileysSession.js';
 import InteractiveButton from '../models/InteractiveButton.js';
 import InteractiveMenu from '../models/InteractiveMenu.js';
 import SimulationMessage from '../models/SimulationMessage.js';
@@ -97,6 +98,67 @@ const logger = pino({ level: 'silent' });
 // Store active sessions: userId -> socket
 export const sessions = new Map();
 
+// Session stability & anti-leak tracking
+const connectingUsers = new Set();
+const reconnectTimers = new Map();
+const reconnectAttemptCounts = new Map();
+let cachedBaileysVersion = null;
+let cachedBaileysVersionAt = 0;
+
+async function getCachedBaileysVersion() {
+    const now = Date.now();
+    if (cachedBaileysVersion && (now - cachedBaileysVersionAt) < 6 * 3600 * 1000) {
+        return cachedBaileysVersion;
+    }
+    const { version } = await fetchLatestBaileysVersion();
+    cachedBaileysVersion = version;
+    cachedBaileysVersionAt = now;
+    return version;
+}
+
+/**
+ * التحقق الدقيق من أن السوكت مفتوح ومتصل فعلياً (وليس مجرد كائن سوكت في طور الاتصال)
+ */
+export function isSocketTrulyOpen(sock) {
+    if (!sock || !sock.user) return false;
+    if (sock.__isClosed === true) return false;
+    if (sock.ws) {
+        if (typeof sock.ws.isOpen === 'boolean') return sock.ws.isOpen;
+        if (sock.ws.socket && typeof sock.ws.socket.readyState === 'number') return sock.ws.socket.readyState === 1;
+        if (typeof sock.ws.readyState === 'number') return sock.ws.readyState === 1;
+    }
+    return sock.__isOpen === true;
+}
+
+/**
+ * التحقق مما إذا كان المستخدم لديه جلسة واتساب مسجلة ومربوطة فعلياً في قاعدة البيانات
+ */
+async function hasRegisteredBaileysCreds(userId) {
+    try {
+        const record = await BaileysSession.findByPk(`user_${userId}_creds`, { attributes: ['data'] });
+        if (!record || !record.data) return false;
+        const parsed = JSON.parse(record.data);
+        return Boolean(parsed?.registered === true && parsed?.me?.id);
+    } catch (_) {
+        return false;
+    }
+}
+
+function cleanupSocketInstance(sock) {
+    if (!sock) return;
+    sock.__isOpen = false;
+    sock.__isClosed = true;
+    try {
+        if (sock.ev) sock.ev.removeAllListeners();
+    } catch (_) {}
+    try {
+        if (typeof sock.end === 'function') sock.end(undefined);
+    } catch (_) {}
+    try {
+        if (sock.ws && typeof sock.ws.close === 'function') sock.ws.close();
+    } catch (_) {}
+}
+
 // In-memory LID → phone number cache (populated from senderPn and phoneNumberShare events)
 const lidPhoneMap = new Map();
 
@@ -105,6 +167,29 @@ const userHourlyMessageCount = new Map();
 const contactDebounceMap = new Map();
 const recentOutgoingMessages = new Map(); // `${remoteJid}:${contentHash}` -> timestamp
 const activeMenuDispatches = new Map();   // remoteJid -> timestamp
+
+// Periodic cleanup for in-memory caches to prevent unbounded heap growth
+setInterval(() => {
+    const now = Date.now();
+    if (lidPhoneMap.size > 10000) {
+        let toDelete = lidPhoneMap.size - 5000;
+        for (const k of lidPhoneMap.keys()) {
+            lidPhoneMap.delete(k);
+            if (--toDelete <= 0) break;
+        }
+    }
+    for (const [k, ts] of activeMenuDispatches.entries()) {
+        if (now - ts > 10 * 60 * 1000) activeMenuDispatches.delete(k);
+    }
+    for (const [k, ts] of contactDebounceMap.entries()) {
+        if (typeof ts === 'number' && now - ts > 10 * 60 * 1000) contactDebounceMap.delete(k);
+    }
+    for (const [uid, times] of userHourlyMessageCount.entries()) {
+        const recent = Array.isArray(times) ? times.filter(t => now - t < 3600000) : [];
+        if (recent.length === 0) userHourlyMessageCount.delete(uid);
+        else userHourlyMessageCount.set(uid, recent);
+    }
+}, 5 * 60 * 1000);
 
 // Helper: Calculate random delay based on text length to simulate human behavior
 function calculateHumanDelay(textLength, minSec = 3, maxSec = 7) {
@@ -172,46 +257,53 @@ async function sendHumanMessage(sock, remoteJid, content, options = {}) {
         }
     }
 
-    try {
-        // Send presence: available
-        if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate('available', remoteJid).catch(() => {}); }
+        let presenceInterval = null;
+        try {
+            // Send presence: available
+            if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate('available', remoteJid).catch(() => {}); }
 
-        // Determine if composing or recording
-        const isAudio = content.audio || (content.mimetype && content.mimetype.startsWith('audio/')) || !!(content.audioMessage);
-        const presenceState = isAudio ? 'recording' : 'composing';
-        
-        // Send presence state (typing/recording)
-        if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate(presenceState, remoteJid).catch(() => {}); }
-        
-        // Keep presence state active during long delays
-        const presenceInterval = setInterval(() => {
-            sock.sendPresenceUpdate(presenceState, remoteJid).catch(() => {});
-        }, 5000);
+            // Determine if composing or recording
+            const isAudio = content.audio || (content.mimetype && content.mimetype.startsWith('audio/')) || !!(content.audioMessage);
+            const presenceState = isAudio ? 'recording' : 'composing';
+            
+            // Send presence state (typing/recording)
+            if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate(presenceState, remoteJid).catch(() => {}); }
+            
+            // Keep presence state active during long delays
+            presenceInterval = setInterval(() => {
+                sock.sendPresenceUpdate(presenceState, remoteJid).catch(() => {});
+            }, 5000);
 
-        // Calculate and execute delay
-        let textLength = 0;
-        if (content.text) {
-            textLength = content.text.length;
-        } else if (content.caption) {
-            textLength = content.caption.length;
+            // Calculate and execute delay
+            let textLength = 0;
+            if (content.text) {
+                textLength = content.text.length;
+            } else if (content.caption) {
+                textLength = content.caption.length;
+            }
+            const delay = calculateHumanDelay(textLength);
+            await new Promise(r => setTimeout(r, delay));
+
+            clearInterval(presenceInterval);
+            presenceInterval = null;
+
+            // Send actual message
+            const sentMsg = await sock.sendMessage(remoteJid, content, msgOptions);
+
+            // Send presence: paused, then unavailable
+            if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {}); }
+            if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate('unavailable', remoteJid).catch(() => {}); }
+
+            return sentMsg;
+        } catch (err) {
+            console.error(`❌ [sendHumanMessage] Error sending message to ${remoteJid}:`, err);
+            throw err;
+        } finally {
+            if (presenceInterval) {
+                clearInterval(presenceInterval);
+                presenceInterval = null;
+            }
         }
-        const delay = calculateHumanDelay(textLength);
-        await new Promise(r => setTimeout(r, delay));
-
-        clearInterval(presenceInterval);
-
-        // Send actual message
-        const sentMsg = await sock.sendMessage(remoteJid, content, msgOptions);
-
-        // Send presence: paused, then unavailable
-        if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {}); }
-        if (typeof sock.sendPresenceUpdate === 'function') { await sock.sendPresenceUpdate('unavailable', remoteJid).catch(() => {}); }
-
-        return sentMsg;
-    } catch (err) {
-        console.error(`❌ [sendHumanMessage] Error sending message to ${remoteJid}:`, err);
-        throw err;
-    }
 }
 
 // Helper: Generate dynamic greetings to diversify menus
@@ -1590,279 +1682,331 @@ export async function handleFunnelStep(sock, remoteJid, customer, userText, msg,
     return false;
 }
 
-export const startSession = async (userId, io, phoneNumber = null) => {
+export const startSession = async (userId, io, phoneNumber = null, options = {}) => {
+    const { isRestore = false } = options || {};
+    const uidNum = parseInt(userId, 10) || userId;
     const isMetaActive = !!(process.env.META_PHONE_NUMBER_ID && process.env.META_ACCESS_TOKEN);
 
-    // Enable Auto Reply in DB
-    const user = await User.findByPk(userId);
-
-    // Check if resuming from Manual Pause
-    if (user && (user.connection_status === 'paused_manual' || user.pause_until)) {
-        console.log(`[Dashboard] Resuming manual pause for User ${userId}`);
-
-        // Notify Control Group via Anti-Ban Queue
-        await sendSystemNotification({
-            userId,
-            message: '✅ تم تشغيل البوت من لوحة التحكم.',
-            type: 'status_update'
-        });
+    if (!phoneNumber && connectingUsers.has(uidNum)) {
+        return { status: 'connecting', message: 'Session startup already in progress' };
     }
 
-    const defaultStatus = isMetaActive ? 'meta_online' : 'online';
-    await User.update({ auto_reply: true, connection_status: defaultStatus, pause_until: null }, { where: { id: userId } });
+    // Cancel any scheduled reconnect timer for this user since we are starting now
+    const pendingTimer = reconnectTimers.get(uidNum);
+    if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        reconnectTimers.delete(uidNum);
+    }
 
-    // Handle pairing request or existing active session
-    if (phoneNumber) {
-        console.log(`[Baileys] Initiating fresh pairing session for User ${userId}, Phone: ${phoneNumber}`);
-        // 1. Clean up any existing socket
-        const existingSock = sessions.get(userId) || sessions.get(String(userId)) || sessions.get(parseInt(userId, 10));
-        if (existingSock) {
+    connectingUsers.add(uidNum);
+    try {
+        // Enable Auto Reply in DB
+        const user = await User.findByPk(userId);
+
+        // Check if resuming from Manual Pause (only for explicit manual start)
+        if (!isRestore && user && (user.connection_status === 'paused_manual' || user.pause_until)) {
+            console.log(`[Dashboard] Resuming manual pause for User ${userId}`);
+
+            // Notify Control Group via Anti-Ban Queue
+            await sendSystemNotification({
+                userId,
+                message: '✅ تم تشغيل البوت من لوحة التحكم.',
+                type: 'status_update'
+            });
+        }
+
+        if (!isRestore) {
+            const defaultStatus = isMetaActive ? 'meta_online' : 'online';
+            await User.update({ auto_reply: true, connection_status: defaultStatus, pause_until: null }, { where: { id: userId } });
+        }
+
+        // Handle pairing request or existing active session
+        if (phoneNumber) {
+            console.log(`[Baileys] Initiating fresh pairing session for User ${userId}, Phone: ${phoneNumber}`);
+            // 1. Clean up any existing socket
+            const existingSock = sessions.get(userId) || sessions.get(String(userId)) || sessions.get(parseInt(userId, 10));
+            if (existingSock) {
+                cleanupSocketInstance(existingSock);
+                sessions.delete(userId);
+                sessions.delete(String(userId));
+                sessions.delete(parseInt(userId, 10));
+            }
+            // 2. Clear old session data from MySQL and disk to guarantee fresh initAuthCreds()
             try {
-                if (existingSock.ev) existingSock.ev.removeAllListeners();
-                if (typeof existingSock.end === 'function') existingSock.end(undefined);
+                const mysqlAuth = await useMySQLAuthState(userId);
+                await mysqlAuth.clearState();
+            } catch (e) {
+                console.error('Error clearing MySQL auth state for pairing:', e);
+            }
+            try {
+                const authPath = path.join('sessions', `auth_info_${userId}`);
+                if (fs.existsSync(authPath)) {
+                    fs.rmSync(authPath, { recursive: true, force: true });
+                }
             } catch (e) {}
-            sessions.delete(userId);
-            sessions.delete(String(userId));
-            sessions.delete(parseInt(userId, 10));
-        }
-        // 2. Clear old session data from MySQL and disk to guarantee fresh initAuthCreds()
-        try {
-            const mysqlAuth = await useMySQLAuthState(userId);
-            await mysqlAuth.clearState();
-        } catch (e) {
-            console.error('Error clearing MySQL auth state for pairing:', e);
-        }
-        try {
-            const authPath = path.join('sessions', `auth_info_${userId}`);
-            if (fs.existsSync(authPath)) {
-                fs.rmSync(authPath, { recursive: true, force: true });
-            }
-        } catch (e) {}
-    } else if (sessions.has(userId) || sessions.has(String(userId)) || sessions.has(parseInt(userId, 10))) {
-        const sock = sessions.get(userId) || sessions.get(String(userId)) || sessions.get(parseInt(userId, 10));
-        // Only return 'already_running' if actually authenticated
-        if (sock && sock.user) {
-            const bPhone = sock.user.id.split(':')[0].split('@')[0];
-            if (io) {
-                if (isMetaActive) {
-                    io.to(`user_${userId}`).emit('status', {
-                        status: 'meta_online',
-                        phone: '201105757366',
-                        name: sock.user.name || "My Bot",
-                        baileysOnline: true,
-                        baileysPhone: bPhone
-                    });
-                } else {
-                    io.to(`user_${userId}`).emit('status', {
-                        status: 'online',
-                        phone: bPhone,
-                        name: sock.user.name || "My Bot",
-                        baileysOnline: true,
-                        baileysPhone: bPhone
-                    });
-                }
-            }
-            return { status: 'already_running', message: 'Bot Auto-Reply Enabled' };
-        }
-    }
-
-    const authPath = path.join('sessions', `auth_info_${userId}`);
-    if (!fs.existsSync(authPath)) fs.mkdirSync(authPath, { recursive: true });
-
-    const { state, saveCreds } = await useMySQLAuthState(userId);
-    const { version } = await fetchLatestBaileysVersion();
-
-    const sock = makeWASocket({
-        version,
-        logger,
-        auth: {
-            creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, logger),
-        },
-        browser: Browsers.ubuntu('Chrome'), // Standard and recognized browser for WhatsApp pairing codes
-        generateHighQualityLinkPreview: true,
-    });
-
-    sessions.set(userId, sock);
-    sessions.set(parseInt(userId, 10), sock);
-    sessions.set(String(userId), sock);
-
-    // Pairing Code Logic
-    if (phoneNumber && !sock.authState.creds.registered) {
-        // Sanitize phone number (remove +, spaces, dashes)
-        const sanitizedPhone = phoneNumber.replace(/[^0-9]/g, '');
-
-        setTimeout(async () => {
-            try {
-                console.log(`[Baileys] Requesting pairing code for: ${sanitizedPhone}`);
-                const code = await sock.requestPairingCode(sanitizedPhone);
-                console.log(`[Baileys] Pairing Code for User ${userId}: ${code}`);
-                if (io) io.to(`user_${userId}`).emit('pairing_code', code);
-            } catch (err) {
-                console.error("[Baileys] Pairing Code Error:", err);
-                if (io) io.to(`user_${userId}`).emit('pairing_error', err.message || String(err));
-            }
-        }, 3000); // Wait 3s to ensure connection init
-    }
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('messages.update', async (updates) => {
-        for (const update of updates) {
-            const { id, remoteJid } = update.key;
-            const status = update.update?.status;
-
-            if (status) {
-                try {
-                    const msg = await Message.findOne({ where: { messageId: id } });
-                    if (msg) {
-                        let newStatus = msg.status;
-                        if (status === 2 && msg.status === 'sent') newStatus = 'delivered';
-                        else if (status === 3 && (msg.status === 'sent' || msg.status === 'delivered')) newStatus = 'read';
-                        else if (status === 4) newStatus = 'read'; // sometimes Baileys sends 4 for read
-
-                        if (newStatus !== msg.status) {
-                            msg.status = newStatus;
-                            await msg.save();
-
-                            // Handle Campaign analytics
-                            if (msg.CampaignId) {
-                                const campaign = await Campaign.findByPk(msg.CampaignId);
-                                if (campaign) {
-                                    if (newStatus === 'delivered' && msg.status !== 'delivered') {
-                                        await campaign.increment('deliveredCount');
-                                    } else if (newStatus === 'read') {
-                                        if (msg.status === 'sent') await campaign.increment('deliveredCount');
-                                        await campaign.increment('readCount');
-                                    }
-                                }
-                            }
-
-                            // Emit live status update to dashboard
-                            if (io) {
-                                io.to(`user_${msg.UserId}`).emit('message_status', { 
-                                    messageId: msg.messageId, 
-                                    status: newStatus,
-                                    remoteJid: msg.remoteJid
-                                });
-                            }
-                        }
-                    }
-                } catch (err) {
-                    console.error('[Baileys Message Status Update Error]:', err);
-                }
-            }
-        }
-    });
-
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr && !phoneNumber && io) io.to(`user_${userId}`).emit('qr_code', qr); // Only emit QR if not using pairing code
-
-        if (connection === 'close') {
-            const statusCode = (lastDisconnect.error)?.output?.statusCode;
-            const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403;
-            const shouldReconnect = !isLoggedOut && statusCode !== DisconnectReason.connectionReplaced && statusCode !== 440;
-            console.log(`[Baileys] 🔌 Session closed for User ${userId}. StatusCode: ${statusCode}, Reconnecting: ${shouldReconnect}`);
-            
-            // Delete all possible key types to prevent false-positive reconnect skips
-            // ANTI-CONFLICT FIX: Only delete if the socket in the Map is exactly THIS socket instance!
-            const currentMapSock = sessions.get(userId) || sessions.get(String(userId)) || sessions.get(parseInt(userId, 10));
-            if (!currentMapSock || currentMapSock === sock) {
-                sessions.delete(userId);
-                sessions.delete(String(userId));
-                sessions.delete(parseInt(userId, 10));
-            } else {
-                console.log(`[Baileys] 🛡️ Ignoring session delete for User ${userId} because a newer socket instance exists.`);
-            }
-
-            if (shouldReconnect) {
-                // Add jitter to avoid reconnect collision with other processes
-                const delay = statusCode === 408 ? 8000 : 3000;
-                setTimeout(() => {
-                    console.log(`[Baileys] 🔄 Auto-reconnecting session for User ${userId}...`);
-                    // Double-check session wasn't already revived by another path
-                    const existingSock = sessions.get(userId) || sessions.get(parseInt(userId, 10)) || sessions.get(String(userId));
-                    if (!existingSock || !existingSock.user) {
-                        startSession(userId, io);
-                    } else {
-                        console.log(`[Baileys] ✅ Session for User ${userId} already reconnected - skipping.`);
-                    }
-                }, delay);
-            } else if (statusCode === 440 || statusCode === DisconnectReason.connectionReplaced) {
-                console.log(`[Baileys] ⚠️ Connection replaced for User ${userId} (StatusCode 440). Not reconnecting this instance and keeping credentials.`);
-                sessions.delete(userId);
-                sessions.delete(parseInt(userId, 10));
-                sessions.delete(String(userId));
-            } else {
-                console.log(`[Baileys] User ${userId} session ended or logged out`);
-                const isMetaActive = !!(process.env.META_PHONE_NUMBER_ID && process.env.META_ACCESS_TOKEN);
-
-                if (isMetaActive) {
-                    // Meta Cloud API is primary and remains active!
-                    await User.update({ notificationPhone: null, connection_status: 'meta_online' }, { where: { id: userId } });
-                    if (io) {
+        } else {
+            const existingSock = sessions.get(userId) || sessions.get(String(userId)) || sessions.get(parseInt(userId, 10));
+            if (isSocketTrulyOpen(existingSock)) {
+                const bPhone = existingSock.user.id.split(':')[0].split('@')[0];
+                if (io) {
+                    if (isMetaActive) {
                         io.to(`user_${userId}`).emit('status', {
                             status: 'meta_online',
                             phone: '201105757366',
-                            baileysOnline: false,
-                            baileysPhone: ''
+                            name: existingSock.user.name || "My Bot",
+                            baileysOnline: true,
+                            baileysPhone: bPhone
+                        });
+                    } else {
+                        io.to(`user_${userId}`).emit('status', {
+                            status: 'online',
+                            phone: bPhone,
+                            name: existingSock.user.name || "My Bot",
+                            baileysOnline: true,
+                            baileysPhone: bPhone
                         });
                     }
-                } else {
-                    await User.update({ linked_phone_number: null, auto_reply: false, connection_status: 'not_registered' }, { where: { id: userId } });
-                    if (io) io.to(`user_${userId}`).emit('status', 'not_registered');
                 }
-
+                return { status: 'already_running', message: 'Bot Auto-Reply Enabled' };
+            }
+            if (existingSock) {
+                cleanupSocketInstance(existingSock);
                 sessions.delete(userId);
                 sessions.delete(String(userId));
                 sessions.delete(parseInt(userId, 10));
-                try {
-                    fs.rmSync(authPath, { recursive: true, force: true });
-                } catch (e) {
-                    console.error("Error removing auth path:", e);
-                }
-                try {
-                    const mysqlAuth = await useMySQLAuthState(userId);
-                    await mysqlAuth.clearState();
-                } catch (e) {
-                    console.error("Error clearing MySQL auth state on logout:", e);
-                }
-            }
-        } else if (connection === 'open') {
-            console.log(`User ${userId} connected via Baileys`);
-            const id = sock.user.id.split(':')[0].split('@')[0];
-            const name = sock.user.name || "My Bot";
-
-            const isMetaActive = !!(process.env.META_PHONE_NUMBER_ID && process.env.META_ACCESS_TOKEN);
-
-            if (isMetaActive) {
-                // Hybrid Mode: Preserve Meta Cloud API primary status and save Baileys phone as notificationPhone
-                await User.update({ notificationPhone: id, auto_reply: true, connection_status: 'meta_online' }, { where: { id: userId } });
-                if (io) {
-                    io.to(`user_${userId}`).emit('status', { 
-                        status: 'meta_online', 
-                        phone: '201105757366', 
-                        name: name,
-                        baileysOnline: true,
-                        baileysPhone: id
-                    });
-                }
-            } else {
-                await User.update({ linked_phone_number: id, connection_status: 'online', auto_reply: true }, { where: { id: userId } });
-                if (io) {
-                    io.to(`user_${userId}`).emit('status', { 
-                        status: 'online', 
-                        phone: id, 
-                        name: name,
-                        baileysOnline: true,
-                        baileysPhone: id
-                    });
-                }
             }
         }
-    });
+
+        const { state, saveCreds } = await useMySQLAuthState(userId);
+
+        // CRITICAL GUARD: Do NOT open unregistered Baileys sockets during auto-restore/health-check/reconnect!
+        if (!phoneNumber && isRestore && (!state?.creds?.registered || !state?.creds?.me?.id)) {
+            console.log(`⏭️ [Baileys] Skipping restore for User ${userId}: no registered WhatsApp session.`);
+            reconnectAttemptCounts.delete(uidNum);
+            return { status: 'not_registered', message: 'No registered WhatsApp session' };
+        }
+
+        const authPath = path.join('sessions', `auth_info_${userId}`);
+        if (!fs.existsSync(authPath)) fs.mkdirSync(authPath, { recursive: true });
+
+        const version = await getCachedBaileysVersion();
+
+        const sock = makeWASocket({
+            version,
+            logger,
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger),
+            },
+            browser: Browsers.ubuntu('Chrome'), // Standard and recognized browser for WhatsApp pairing codes
+            generateHighQualityLinkPreview: true,
+        });
+        sock.__createdAt = Date.now();
+        sock.__isOpen = false;
+        sock.__isClosed = false;
+
+        sessions.set(userId, sock);
+        sessions.set(parseInt(userId, 10), sock);
+        sessions.set(String(userId), sock);
+
+        // Pairing Code Logic
+        if (phoneNumber && !sock.authState.creds.registered) {
+            // Sanitize phone number (remove +, spaces, dashes)
+            const sanitizedPhone = phoneNumber.replace(/[^0-9]/g, '');
+
+            setTimeout(async () => {
+                try {
+                    console.log(`[Baileys] Requesting pairing code for: ${sanitizedPhone}`);
+                    const code = await sock.requestPairingCode(sanitizedPhone);
+                    console.log(`[Baileys] Pairing Code for User ${userId}: ${code}`);
+                    if (io) io.to(`user_${userId}`).emit('pairing_code', code);
+                } catch (err) {
+                    console.error("[Baileys] Pairing Code Error:", err);
+                    if (io) io.to(`user_${userId}`).emit('pairing_error', err.message || String(err));
+                }
+            }, 3000); // Wait 3s to ensure connection init
+        }
+
+        sock.ev.on('creds.update', saveCreds);
+
+        sock.ev.on('messages.update', async (updates) => {
+            for (const update of updates) {
+                const { id, remoteJid } = update.key;
+                const status = update.update?.status;
+
+                if (status) {
+                    try {
+                        const msg = await Message.findOne({ where: { messageId: id } });
+                        if (msg) {
+                            let newStatus = msg.status;
+                            if (status === 2 && msg.status === 'sent') newStatus = 'delivered';
+                            else if (status === 3 && (msg.status === 'sent' || msg.status === 'delivered')) newStatus = 'read';
+                            else if (status === 4) newStatus = 'read'; // sometimes Baileys sends 4 for read
+
+                            if (newStatus !== msg.status) {
+                                msg.status = newStatus;
+                                await msg.save();
+
+                                // Handle Campaign analytics
+                                if (msg.CampaignId) {
+                                    const campaign = await Campaign.findByPk(msg.CampaignId);
+                                    if (campaign) {
+                                        if (newStatus === 'delivered' && msg.status !== 'delivered') {
+                                            await campaign.increment('deliveredCount');
+                                        } else if (newStatus === 'read') {
+                                            if (msg.status === 'sent') await campaign.increment('deliveredCount');
+                                            await campaign.increment('readCount');
+                                        }
+                                    }
+                                }
+
+                                // Emit live status update to dashboard
+                                if (io) {
+                                    io.to(`user_${msg.UserId}`).emit('message_status', { 
+                                        messageId: msg.messageId, 
+                                        status: newStatus,
+                                        remoteJid: msg.remoteJid
+                                    });
+                                }
+                            }
+                        }
+                    } catch (err) {
+                        console.error('[Baileys Message Status Update Error]:', err);
+                    }
+                }
+            }
+        });
+
+        sock.ev.on('connection.update', async (update) => {
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr && !phoneNumber && io) io.to(`user_${userId}`).emit('qr_code', qr); // Only emit QR if not using pairing code
+
+            if (connection === 'close') {
+                sock.__isOpen = false;
+                sock.__isClosed = true;
+
+                const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+                const isRegistered = Boolean(sock.authState?.creds?.registered);
+                const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403;
+                const isUnregisteredRejection = (statusCode === 405 && !isRegistered);
+                const shouldReconnect = !isLoggedOut && !isUnregisteredRejection && statusCode !== DisconnectReason.connectionReplaced && statusCode !== 440;
+                console.log(`[Baileys] 🔌 Session closed for User ${userId}. StatusCode: ${statusCode}, Registered: ${isRegistered}, Reconnecting: ${shouldReconnect}`);
+                
+                try { sock.ev.removeAllListeners(); } catch (_) {}
+
+                // Delete all possible key types to prevent false-positive reconnect skips
+                // ANTI-CONFLICT FIX: Only delete if the socket in the Map is exactly THIS socket instance!
+                const currentMapSock = sessions.get(userId) || sessions.get(String(userId)) || sessions.get(parseInt(userId, 10));
+                if (!currentMapSock || currentMapSock === sock) {
+                    sessions.delete(userId);
+                    sessions.delete(String(userId));
+                    sessions.delete(parseInt(userId, 10));
+                } else {
+                    console.log(`[Baileys] 🛡️ Ignoring session delete for User ${userId} because a newer socket instance exists.`);
+                    return;
+                }
+
+                if (shouldReconnect) {
+                    const prevTimer = reconnectTimers.get(uidNum);
+                    if (prevTimer) clearTimeout(prevTimer);
+
+                    const attempt = (reconnectAttemptCounts.get(uidNum) || 0) + 1;
+                    reconnectAttemptCounts.set(uidNum, attempt);
+
+                    const baseDelay = (statusCode === 405 || statusCode === 408) ? 10000 : 3000;
+                    const delay = Math.min(180000, baseDelay * Math.pow(2, Math.min(attempt - 1, 4))) + Math.floor(Math.random() * 2000);
+
+                    console.log(`[Baileys] ⏳ Scheduling reconnect #${attempt} for User ${userId} in ${Math.round(delay / 1000)}s...`);
+                    const timer = setTimeout(() => {
+                        reconnectTimers.delete(uidNum);
+                        console.log(`[Baileys] 🔄 Auto-reconnecting session for User ${userId}...`);
+                        const existingSock = sessions.get(userId) || sessions.get(parseInt(userId, 10)) || sessions.get(String(userId));
+                        if (!isSocketTrulyOpen(existingSock)) {
+                            startSession(userId, io, null, { isRestore: true });
+                        } else {
+                            console.log(`[Baileys] ✅ Session for User ${userId} already reconnected - skipping.`);
+                        }
+                    }, delay);
+                    reconnectTimers.set(uidNum, timer);
+                } else if (isUnregisteredRejection) {
+                    console.log(`[Baileys] 🛑 Unregistered session rejected (405) for User ${userId}. Stopping auto-reconnect until manually paired.`);
+                    reconnectAttemptCounts.delete(uidNum);
+                } else if (statusCode === 440 || statusCode === DisconnectReason.connectionReplaced) {
+                    console.log(`[Baileys] ⚠️ Connection replaced for User ${userId} (StatusCode 440). Not reconnecting this instance and keeping credentials.`);
+                    reconnectAttemptCounts.delete(uidNum);
+                } else {
+                    console.log(`[Baileys] User ${userId} session ended or logged out`);
+                    reconnectAttemptCounts.delete(uidNum);
+                    const isMetaActive = !!(process.env.META_PHONE_NUMBER_ID && process.env.META_ACCESS_TOKEN);
+
+                    if (isMetaActive) {
+                        // Meta Cloud API is primary and remains active!
+                        await User.update({ notificationPhone: null, connection_status: 'meta_online' }, { where: { id: userId } });
+                        if (io) {
+                            io.to(`user_${userId}`).emit('status', {
+                                status: 'meta_online',
+                                phone: '201105757366',
+                                baileysOnline: false,
+                                baileysPhone: ''
+                            });
+                        }
+                    } else {
+                        await User.update({ linked_phone_number: null, auto_reply: false, connection_status: 'not_registered' }, { where: { id: userId } });
+                        if (io) io.to(`user_${userId}`).emit('status', 'not_registered');
+                    }
+
+                    try {
+                        fs.rmSync(authPath, { recursive: true, force: true });
+                    } catch (e) {
+                        console.error("Error removing auth path:", e);
+                    }
+                    try {
+                        const mysqlAuth = await useMySQLAuthState(userId);
+                        await mysqlAuth.clearState();
+                    } catch (e) {
+                        console.error("Error clearing MySQL auth state on logout:", e);
+                    }
+                }
+            } else if (connection === 'open') {
+                sock.__isOpen = true;
+                sock.__isClosed = false;
+                reconnectAttemptCounts.delete(uidNum);
+                console.log(`User ${userId} connected via Baileys`);
+                const id = sock.user.id.split(':')[0].split('@')[0];
+                const name = sock.user.name || "My Bot";
+
+                const isMetaActive = !!(process.env.META_PHONE_NUMBER_ID && process.env.META_ACCESS_TOKEN);
+
+                if (isMetaActive) {
+                    // Hybrid Mode: Preserve Meta Cloud API primary status and save Baileys phone as notificationPhone
+                    await User.update({ notificationPhone: id, auto_reply: true, connection_status: 'meta_online' }, { where: { id: userId } });
+                    if (io) {
+                        io.to(`user_${userId}`).emit('status', { 
+                            status: 'meta_online', 
+                            phone: '201105757366', 
+                            name: name,
+                            baileysOnline: true,
+                            baileysPhone: id
+                        });
+                    }
+                } else {
+                    await User.update({ linked_phone_number: id, connection_status: 'online', auto_reply: true }, { where: { id: userId } });
+                    if (io) {
+                        io.to(`user_${userId}`).emit('status', { 
+                            status: 'online', 
+                            phone: id, 
+                            name: name,
+                            baileysOnline: true,
+                            baileysPhone: id
+                        });
+                    }
+                }
+            }
+        });
+    } finally {
+        connectingUsers.delete(uidNum);
+    }
 
     // Listen for LID → phone number sharing events (Baileys v6)
     // When a user shares their phone number, WhatsApp sends this event
@@ -3466,8 +3610,14 @@ export const restoreSessions = async (io) => {
     try {
         const users = await User.findAll({ where: { is_active: true, [Op.or]: [{ auto_reply: true }, { connection_status: 'online' }] } });
         for (const user of users) {
+            const isRegistered = await hasRegisteredBaileysCreds(user.id);
+            if (!isRegistered) {
+                console.log(`⏭️ Skipping restore for user ${user.id} (no registered WhatsApp creds).`);
+                continue;
+            }
             console.log(`♻️ Restoring session for user ${user.id}`);
-            await startSession(user.id, io);
+            await startSession(user.id, io, null, { isRestore: true });
+            await new Promise(r => setTimeout(r, 500));
         }
     } catch (error) {
         console.error("❌ Error restoring sessions:", error);
@@ -4986,7 +5136,7 @@ export const generateDailyKPI = async () => {
         for (const userObj of usersWithControlGroup) {
             const ownerId = userObj.id;
             const sock = sessions.get(ownerId);
-            if (!sock || !sock.user || sock.ws?.readyState !== 1) continue;
+            if (!isSocketTrulyOpen(sock)) continue;
 
             const { getAllEmployeesKPI } = await import('../services/kpiService.js');
             const kpis = await getAllEmployeesKPI(ownerId, { period: yesterdayStr, periodType: 'daily' });
@@ -5263,20 +5413,35 @@ export const checkSocketHealth = async (io) => {
         const activeUsers = await User.findAll({ where: { is_active: true, [Op.or]: [{ auto_reply: true }, { connection_status: 'online' }] } });
         for (const user of activeUsers) {
             const userId = user.id;
-            const sock = sessions.get(userId) || sessions.get(parseInt(userId, 10)) || sessions.get(String(userId));
-            const sessionExists = sessions.has(userId) || sessions.has(parseInt(userId, 10)) || sessions.has(String(userId));
-            const isAlive = sock && sock.user;
+            const uidNum = parseInt(userId, 10) || userId;
+            const sock = sessions.get(userId) || sessions.get(uidNum) || sessions.get(String(userId));
+            const isAlive = isSocketTrulyOpen(sock);
 
-            if (!isAlive && !sessionExists) {
-                // Only revive if NO session entry at all (session was fully destroyed)
-                // If session exists but sock.user is null = Baileys is reconnecting, DON'T interfere!
-                const authPath = path.join('sessions', `auth_info_${userId}`);
-                if (fs.existsSync(authPath)) {
-                    console.log(`🚑 [Auto-Healer] No session found for User ${userId}. Reviving...`);
-                    await startSession(userId, io);
+            if (isAlive) continue;
+
+            // If startup or backoff timer is already active, let it run without interference
+            if (connectingUsers.has(uidNum) || reconnectTimers.has(uidNum)) {
+                continue;
+            }
+
+            // Only manage users that actually have registered Baileys WhatsApp credentials
+            const isRegistered = await hasRegisteredBaileysCreds(userId);
+            if (!isRegistered) {
+                continue;
+            }
+
+            if (!sock) {
+                console.log(`🚑 [Auto-Healer] No active session found for registered User ${userId}. Reviving...`);
+                await startSession(userId, io, null, { isRestore: true });
+            } else {
+                // Socket exists but is NOT truly open: check if it's stuck connecting for > 2 minutes
+                const ageMs = Date.now() - (sock.__createdAt || 0);
+                if (ageMs > 2 * 60 * 1000) {
+                    console.log(`🚑 [Auto-Healer] Session for User ${userId} stuck connecting for ${Math.round(ageMs / 1000)}s. Resetting & reviving...`);
+                    await startSession(userId, io, null, { isRestore: true });
+                } else {
+                    console.log(`⏳ [Auto-Healer] Session for User ${userId} is currently connecting (${Math.round(ageMs / 1000)}s) - not interfering.`);
                 }
-            } else if (!isAlive && sessionExists) {
-                console.log(`⏳ [Auto-Healer] Session for User ${userId} exists but reconnecting - not interfering.`);
             }
         }
     } catch (err) {

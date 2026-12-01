@@ -22,9 +22,43 @@ const logger = pino({ level: 'silent' });
 
 // الخريطة المركزية لجلسات المراقب الصامت حسب معرف المستخدم
 export const observerSessions = new Map();
+const observerConnectingUsers = new Set();
+const observerReconnectTimers = new Map();
+const observerReconnectAttempts = new Map();
+const observerLastGroupSyncAt = new Map();
+let cachedObserverWaVersion = null;
+let cachedObserverWaVersionAt = 0;
+
+async function getCachedObserverBaileysVersion() {
+    const now = Date.now();
+    if (cachedObserverWaVersion && (now - cachedObserverWaVersionAt) < 6 * 3600 * 1000) {
+        return cachedObserverWaVersion;
+    }
+    const { version } = await fetchLatestBaileysVersion();
+    cachedObserverWaVersion = version;
+    cachedObserverWaVersionAt = now;
+    return version;
+}
 
 // ذاكرة تخزين مؤقت لميتاداتا الجروبات لتسريع المعالجة وتفادي الحظر
 const groupMetadataCache = new Map();
+
+// تنظيف دوري لكاش الميتاداتا حتى لا يكبر في الذاكرة
+setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of groupMetadataCache.entries()) {
+        if (!v || (now - v.timestamp) > 6 * 3600 * 1000) {
+            groupMetadataCache.delete(k);
+        }
+    }
+    if (groupMetadataCache.size > 4000) {
+        let drop = groupMetadataCache.size - 3500;
+        for (const k of groupMetadataCache.keys()) {
+            groupMetadataCache.delete(k);
+            if (--drop <= 0) break;
+        }
+    }
+}, 30 * 60 * 1000);
 
 async function getCachedGroupMetadata(sock, jid) {
     if (!sock || !jid) return null;
@@ -347,155 +381,199 @@ async function transcribeAudioWithGemini(audioBuffer, mimeType = 'audio/ogg') {
  */
 export async function startObserverSession(userId = 3, phoneNumber = null, io = null) {
     const uId = parseInt(userId, 10);
-    console.log(`🕵️‍♂️ [Observer] Starting session for User ${uId}... Phone: ${phoneNumber || 'QR / Restore mode'}`);
-
-    // إيقاف وتنظيف أي سوكت سابق
-    const existing = observerSessions.get(uId);
-    if (existing && existing.sock) {
-        try {
-            if (existing.sock.ev) existing.sock.ev.removeAllListeners();
-            if (typeof existing.sock.end === 'function') existing.sock.end(undefined);
-        } catch (_) {}
+    if (!phoneNumber && observerConnectingUsers.has(uId)) {
+        return { success: true, status: 'connecting', message: 'جلسة المراقب قيد الاتصال بالفعل' };
     }
 
-    const authPath = path.join(process.cwd(), 'sessions', `observer_${uId}`);
-    if (phoneNumber) {
-        // عند طلب كود ربط جديد، ننظف مجلد الجلسة للحصول على كود جديد تماماً
-        try {
-            if (fs.existsSync(authPath)) {
-                fs.rmSync(authPath, { recursive: true, force: true });
-            }
-        } catch (_) {}
+    const pendingTimer = observerReconnectTimers.get(uId);
+    if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        observerReconnectTimers.delete(uId);
     }
 
-    if (!fs.existsSync(authPath)) fs.mkdirSync(authPath, { recursive: true });
+    observerConnectingUsers.add(uId);
+    try {
+        console.log(`🕵️‍♂️ [Observer] Starting session for User ${uId}... Phone: ${phoneNumber || 'QR / Restore mode'}`);
 
-    const { state, saveCreds } = await useMultiFileAuthState(authPath);
-    const { version } = await fetchLatestBaileysVersion();
-
-    const sessionData = {
-        sock: null,
-        status: 'connecting',
-        phone: null,
-        name: null,
-        qr: null,
-        pairingCode: null
-    };
-    observerSessions.set(uId, sessionData);
-
-    const sock = makeWASocket({
-        version,
-        logger,
-        auth: {
-            creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, logger),
-        },
-        browser: Browsers.ubuntu('Chrome'),
-        generateHighQualityLinkPreview: false,
-        syncFullHistory: false
-    });
-
-    sessionData.sock = sock;
-
-    // حفظ بيانات الاعتماد
-    sock.ev.on('creds.update', saveCreds);
-
-    // طلب كود الربط إذا تم إدخال رقم هاتف
-    if (phoneNumber && !sock.authState.creds.registered) {
-        const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
-        setTimeout(async () => {
+        // إيقاف وتنظيف أي سوكت سابق
+        const existing = observerSessions.get(uId);
+        if (existing && existing.sock) {
             try {
-                console.log(`🕵️‍♂️ [Observer] Requesting pairing code for: ${cleanPhone}`);
-                const code = await sock.requestPairingCode(cleanPhone);
-                console.log(`🕵️‍♂️ [Observer] Pairing Code generated: ${code}`);
-                sessionData.status = 'pairing_code';
-                sessionData.pairingCode = code;
-                if (io) {
-                    io.to(`user_${uId}`).emit('observer_pairing_code', { code });
-                }
-            } catch (err) {
-                console.error("❌ [Observer] Pairing Code Error:", err);
-                sessionData.status = 'error';
-                if (io) {
-                    io.to(`user_${uId}`).emit('observer_error', { message: 'فشل توليد كود الربط: ' + err.message });
-                }
-            }
-        }, 1500);
-    }
-
-    // مراقبة تحديثات الاتصال
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr && !phoneNumber) {
-            sessionData.status = 'qr';
-            sessionData.qr = qr;
-            if (io) {
-                io.to(`user_${uId}`).emit('observer_qr', { qr });
-            }
+                if (existing.sock.ev) existing.sock.ev.removeAllListeners();
+                if (typeof existing.sock.end === 'function') existing.sock.end(undefined);
+                if (existing.sock.ws && typeof existing.sock.ws.close === 'function') existing.sock.ws.close();
+            } catch (_) {}
         }
 
-        if (connection === 'open') {
-            const rawPhone = sock.user?.id ? sock.user.id.split(':')[0].split('@')[0] : '';
-            sessionData.status = 'connected';
-            sessionData.phone = rawPhone;
-            sessionData.name = sock.user?.name || 'مراقب الأعمال';
-            sessionData.qr = null;
-            sessionData.pairingCode = null;
-
-            console.log(`✅ [Observer] Connected successfully as ${rawPhone} (${sessionData.name})`);
-
-            // جلب وطباعة كل الجروبات المشارك فيها الحساب فورياً للمطابقة
+        const authPath = path.join(process.cwd(), 'sessions', `observer_${uId}`);
+        if (phoneNumber) {
+            // عند طلب كود ربط جديد، ننظف مجلد الجلسة للحصول على كود جديد تماماً
             try {
-                const parts = await sock.groupFetchAllParticipating();
-                if (parts) {
-                    const groupNames = [];
-                    for (const [jid, g] of Object.entries(parts)) {
-                        groupMetadataCache.set(jid, { data: g, timestamp: Date.now() });
-                        groupNames.push(g.subject || jid);
-                    }
-                    console.log(`📋 [Observer Groups (${groupNames.length})]:\n${groupNames.map(n => '  - ' + n).join('\n')}`);
+                if (fs.existsSync(authPath)) {
+                    fs.rmSync(authPath, { recursive: true, force: true });
                 }
-            } catch (gErr) {
-                console.error('❌ [Observer Group Fetch Error]:', gErr.message);
-            }
-            if (io) {
-                io.to(`user_${uId}`).emit('observer_status', {
-                    status: 'connected',
-                    phone: rawPhone,
-                    name: sessionData.name
-                });
-            }
-        } else if (connection === 'close') {
-            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            console.log(`⚠️ [Observer] Connection closed. Reason:`, lastDisconnect?.error?.message, `Should reconnect: ${shouldReconnect}`);
+            } catch (_) {}
+        }
 
-            if (shouldReconnect) {
-                sessionData.status = 'connecting';
-                if (io) {
-                    io.to(`user_${uId}`).emit('observer_status', { status: 'connecting' });
+        if (!fs.existsSync(authPath)) fs.mkdirSync(authPath, { recursive: true });
+
+        const { state, saveCreds } = await useMultiFileAuthState(authPath);
+        const version = await getCachedObserverBaileysVersion();
+
+        const sessionData = {
+            sock: null,
+            status: 'connecting',
+            phone: null,
+            name: null,
+            qr: null,
+            pairingCode: null
+        };
+        observerSessions.set(uId, sessionData);
+
+        const sock = makeWASocket({
+            version,
+            logger,
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger),
+            },
+            browser: Browsers.ubuntu('Chrome'),
+            generateHighQualityLinkPreview: false,
+            syncFullHistory: false
+        });
+
+        sessionData.sock = sock;
+
+        // حفظ بيانات الاعتماد
+        sock.ev.on('creds.update', saveCreds);
+
+        // طلب كود الربط إذا تم إدخال رقم هاتف
+        if (phoneNumber && !sock.authState.creds.registered) {
+            const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
+            setTimeout(async () => {
+                try {
+                    console.log(`🕵️‍♂️ [Observer] Requesting pairing code for: ${cleanPhone}`);
+                    const code = await sock.requestPairingCode(cleanPhone);
+                    console.log(`🕵️‍♂️ [Observer] Pairing Code generated: ${code}`);
+                    sessionData.status = 'pairing_code';
+                    sessionData.pairingCode = code;
+                    if (io) {
+                        io.to(`user_${uId}`).emit('observer_pairing_code', { code });
+                    }
+                } catch (err) {
+                    console.error("❌ [Observer] Pairing Code Error:", err);
+                    sessionData.status = 'error';
+                    if (io) {
+                        io.to(`user_${uId}`).emit('observer_error', { message: 'فشل توليد كود الربط: ' + err.message });
+                    }
                 }
-                setTimeout(() => startObserverSession(uId, null, io), 5000);
-            } else {
-                sessionData.status = 'disconnected';
-                sessionData.phone = null;
-                sessionData.name = null;
+            }, 1500);
+        }
+
+        // مراقبة تحديثات الاتصال
+        sock.ev.on('connection.update', async (update) => {
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr && !phoneNumber) {
+                sessionData.status = 'qr';
+                sessionData.qr = qr;
+                if (io) {
+                    io.to(`user_${uId}`).emit('observer_qr', { qr });
+                }
+            }
+
+            if (connection === 'open') {
+                observerReconnectAttempts.delete(uId);
+                const rawPhone = sock.user?.id ? sock.user.id.split(':')[0].split('@')[0] : '';
+                sessionData.status = 'connected';
+                sessionData.phone = rawPhone;
+                sessionData.name = sock.user?.name || 'مراقب الأعمال';
                 sessionData.qr = null;
                 sessionData.pairingCode = null;
-                try {
-                    if (fs.existsSync(authPath)) {
-                        fs.rmSync(authPath, { recursive: true, force: true });
+
+                console.log(`✅ [Observer] Connected successfully as ${rawPhone} (${sessionData.name})`);
+
+                // جلب الجروبات فقط إذا لم يتم جلبها خلال الساعة الأخيرة لتفادي تضخم الذاكرة واللوجات مع كل reconnect
+                const lastSync = observerLastGroupSyncAt.get(uId) || 0;
+                if (Date.now() - lastSync > 3600000) {
+                    try {
+                        const parts = await sock.groupFetchAllParticipating();
+                        if (parts) {
+                            let count = 0;
+                            for (const [jid, g] of Object.entries(parts)) {
+                                groupMetadataCache.set(jid, { data: { id: g.id, subject: g.subject }, timestamp: Date.now() });
+                                count++;
+                            }
+                            observerLastGroupSyncAt.set(uId, Date.now());
+                            console.log(`📋 [Observer Groups]: Cached ${count} participating group subjects.`);
+                        }
+                    } catch (gErr) {
+                        console.error('❌ [Observer Group Fetch Error]:', gErr.message);
                     }
-                } catch (_) {}
+                }
                 if (io) {
-                    io.to(`user_${uId}`).emit('observer_status', { status: 'disconnected' });
+                    io.to(`user_${uId}`).emit('observer_status', {
+                        status: 'connected',
+                        phone: rawPhone,
+                        name: sessionData.name
+                    });
+                }
+            } else if (connection === 'close') {
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403;
+                const isUnregisteredRejection = (statusCode === 405 && !sock.authState?.creds?.registered);
+                const shouldReconnect = !isLoggedOut && !isUnregisteredRejection && statusCode !== DisconnectReason.connectionReplaced && statusCode !== 440;
+                console.log(`⚠️ [Observer] Connection closed (status=${statusCode}). Reason:`, lastDisconnect?.error?.message, `Should reconnect: ${shouldReconnect}`);
+
+                try { sock.ev.removeAllListeners(); } catch (_) {}
+
+                // تجنب حذف جلسة أحدث إن وجدت
+                const cur = observerSessions.get(uId);
+                if (cur && cur.sock !== sock) {
+                    return;
+                }
+
+                if (shouldReconnect) {
+                    sessionData.status = 'connecting';
+                    if (io) {
+                        io.to(`user_${uId}`).emit('observer_status', { status: 'connecting' });
+                    }
+                    const prev = observerReconnectTimers.get(uId);
+                    if (prev) clearTimeout(prev);
+
+                    const attempt = (observerReconnectAttempts.get(uId) || 0) + 1;
+                    observerReconnectAttempts.set(uId, attempt);
+                    const baseDelay = (statusCode === 405 || statusCode === 408) ? 10000 : 5000;
+                    const delay = Math.min(180000, baseDelay * Math.pow(2, Math.min(attempt - 1, 4))) + Math.floor(Math.random() * 2000);
+
+                    const timer = setTimeout(() => {
+                        observerReconnectTimers.delete(uId);
+                        startObserverSession(uId, null, io);
+                    }, delay);
+                    observerReconnectTimers.set(uId, timer);
+                } else {
+                    observerReconnectAttempts.delete(uId);
+                    sessionData.status = 'disconnected';
+                    sessionData.phone = null;
+                    sessionData.name = null;
+                    sessionData.qr = null;
+                    sessionData.pairingCode = null;
+                    if (isLoggedOut) {
+                        try {
+                            if (fs.existsSync(authPath)) {
+                                fs.rmSync(authPath, { recursive: true, force: true });
+                            }
+                        } catch (_) {}
+                    }
+                    if (io) {
+                        io.to(`user_${uId}`).emit('observer_status', { status: 'disconnected' });
+                    }
                 }
             }
-        }
-    });
+        });
 
-    // مراقبة الرسائل الواردة والصادرة وتسجيلها صامتاً (Zero-Interaction)
-    sock.ev.on('messages.upsert', async (upsert) => {
+        // مراقبة الرسائل الواردة والصادرة وتسجيلها صامتاً (Zero-Interaction)
+        sock.ev.on('messages.upsert', async (upsert) => {
         try {
             if (!upsert.messages || upsert.messages.length === 0) return;
             console.log(`📨 [Observer Event] Upsert type: ${upsert.type} | Count: ${upsert.messages.length} | JID: ${upsert.messages[0]?.key?.remoteJid}`);
@@ -802,6 +880,9 @@ export async function startObserverSession(userId = 3, phoneNumber = null, io = 
     });
 
     return sessionData;
+    } finally {
+        observerConnectingUsers.delete(uId);
+    }
 }
 
 /**
